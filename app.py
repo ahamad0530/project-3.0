@@ -1,0 +1,415 @@
+"""
+Student Performance Prediction — Flask Web Application
+Run: python app.py
+Open: http://127.0.0.1:5000
+"""
+
+import os, json
+import numpy as np
+import pandas as pd
+import joblib
+from flask import Flask, render_template, request, redirect, url_for, jsonify, session
+import secrets
+import sqlite3
+
+# ─── App Setup ────────────────────────────────────────────────────────────────
+app = Flask(__name__)
+app.secret_key = secrets.token_hex(16)
+BASE_DIR   = os.path.dirname(os.path.abspath(__file__))
+MODEL_PATH = os.path.join(BASE_DIR, 'model.pkl')
+DATA_PATH  = os.path.join(BASE_DIR, 'student_performance.csv')
+
+# Load model once at startup
+model = joblib.load(MODEL_PATH)
+
+# Load dataset for dashboard stats
+df = pd.read_csv(DATA_PATH)
+df.fillna(df.median(numeric_only=True), inplace=True)
+
+# Initialize predictions DB
+def init_db():
+    conn = sqlite3.connect(os.path.join(BASE_DIR, 'predictions.db'))
+    cursor = conn.cursor()
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS predictions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            roll_number TEXT,
+            academic_year TEXT,
+            study_hours REAL,
+            attendance REAL,
+            assignments_completed REAL,
+            previous_grade REAL,
+            participation REAL,
+            sleep_hours REAL,
+            internet_usage REAL,
+            final_score REAL,
+            grade TEXT,
+            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    conn.commit()
+    conn.close()
+
+init_db()
+
+FEATURES = ['study_hours','attendance','assignments_completed',
+            'previous_grade','participation','sleep_hours','internet_usage']
+
+# ─── Helper ───────────────────────────────────────────────────────────────────
+def get_grade(score):
+    if score >= 90: return 'A+', 'Outstanding'
+    if score >= 80: return 'A',  'Excellent'
+    if score >= 70: return 'B',  'Good'
+    if score >= 60: return 'C',  'Average'
+    if score >= 50: return 'D',  'Below Average'
+    return 'F', 'Needs Improvement'
+
+def get_tips(data):
+    tips = []
+    if data['study_hours'] < 4:
+        tips.append("📚 Increase study hours to at least 4–6 hours per day.")
+    if data['attendance'] < 75:
+        tips.append("🏫 Improve class attendance — aim for 80%+.")
+    if data['assignments_completed'] < 7:
+        tips.append("📝 Complete more assignments for better scores.")
+    if data['sleep_hours'] < 6:
+        tips.append("😴 Get adequate sleep (7–8 hrs) for better focus.")
+    if data['internet_usage'] > 5:
+        tips.append("📵 Reduce recreational internet usage during study time.")
+    if not tips:
+        tips.append("🎉 Keep up the excellent habits!")
+    return tips
+
+# ─── Routes ───────────────────────────────────────────────────────────────────
+@app.route('/')
+def index():
+    stats = {
+        'total_students': len(df),
+        'avg_score':      round(df['final_score'].mean(), 1),
+        'top_score':      round(df['final_score'].max(), 1),
+        'pass_rate':      round((df['final_score'] >= 50).mean() * 100, 1),
+    }
+    return render_template('index.html', stats=stats)
+
+
+@app.route('/dashboard')
+def dashboard():
+    # Summary metrics for the top cards
+    total_records = len(df)
+    avg_score = round(df['final_score'].mean(), 1)
+    pass_rate = round((df['final_score'] >= 50).mean() * 100, 1)
+    top_performers = int((df['final_score'] >= 90).sum())
+
+    # Get the latest 100 results, assuming latest are at the bottom of the dataset
+    recent_results = df.tail(100).iloc[::-1].to_dict(orient='records')
+
+    # Grade distribution for a summary chart
+    bins   = [0, 50, 60, 70, 80, 90, 101]
+    labels = ['F (<50)', 'D (50-60)', 'C (60-70)', 'B (70-80)', 'A (80-90)', 'A+ (90+)']
+    df['grade_bin'] = pd.cut(df['final_score'], bins=bins, labels=labels, right=False)
+    grade_dist = df['grade_bin'].value_counts().sort_index().to_dict()
+
+    # Model metrics (hard-coded from training for display)
+    metrics = {
+        'Linear Regression': {'R2': 0.8957, 'MAE': 3.31, 'MSE': 18.07},
+        'Decision Tree':     {'R2': 0.6959, 'MAE': 5.64, 'MSE': 52.70},
+        'Random Forest':     {'R2': 0.8592, 'MAE': 3.88, 'MSE': 24.39},
+    }
+
+    # Data for live interactive charts
+    study_vs_score = {'x': df['study_hours'].tolist(), 'y': df['final_score'].tolist()}
+    
+    att_bins = [0, 50, 60, 70, 80, 90, 101]
+    att_labels = ['<50%', '50-60%', '60-70%', '70-80%', '80-90%', '90-100%']
+    df['att_bin'] = pd.cut(df['attendance'], bins=att_bins, labels=att_labels, right=False)
+    # Using observed=False to silence Pandas warning for categorical groupby
+    att_vs_score = df.groupby('att_bin', observed=False)['final_score'].mean().fillna(0).to_dict()
+    
+    prev_vs_score = {'x': df['previous_grade'].tolist(), 'y': df['final_score'].tolist()}
+    
+    from sklearn.ensemble import RandomForestRegressor
+    rf = RandomForestRegressor(n_estimators=30, random_state=42)
+    rf.fit(df[FEATURES], df['final_score'])
+    feat_imp_data = {'labels': FEATURES, 'values': rf.feature_importances_.tolist()}
+    
+    corr_cols = FEATURES + ['final_score']
+    heatmap_data = {
+        'z': df[corr_cols].corr().values.tolist(),
+        'x': corr_cols,
+        'y': corr_cols
+    }
+    
+    chart_data = {
+        'study_vs_score': study_vs_score,
+        'att_vs_score': att_vs_score,
+        'prev_vs_score': prev_vs_score,
+        'feat_imp': feat_imp_data,
+        'heatmap': heatmap_data
+    }
+
+    summary = {
+        'total': total_records,
+        'avg_score': avg_score,
+        'pass_rate': pass_rate,
+        'top_performers': top_performers
+    }
+
+    return render_template('dashboard.html', summary=summary,
+                           results=recent_results, grade_dist=json.dumps(grade_dist),
+                           metrics=metrics, chart_data=json.dumps(chart_data))
+
+
+@app.route('/about', methods=['GET'])
+def about():
+    return render_template('about.html')
+
+@app.route('/department', methods=['GET'])
+def department():
+    return render_template('department.html')
+
+@app.route('/contact', methods=['GET'])
+def contact():
+    return render_template('contact.html')
+
+@app.route('/view_csv', methods=['GET'])
+def view_csv():
+    global df
+    filter_type = request.args.get('filter')
+    
+    display_df = df.copy()
+    title_suffix = ""
+    
+    if filter_type == 'top':
+        max_score = df['final_score'].max()
+        display_df = df[df['final_score'] == max_score]
+        title_suffix = " - Top Scorers"
+    elif filter_type == 'pass':
+        display_df = df[df['final_score'] >= 50]
+        title_suffix = " - Passed Students"
+    elif filter_type == 'average':
+        avg = df['final_score'].mean()
+        display_df = df[(df['final_score'] >= avg - 5) & (df['final_score'] <= avg + 5)]
+        title_suffix = " - Average Scorers"
+        
+    return render_template('view_csv.html', 
+                           table=display_df.to_html(classes='table table-dark table-striped table-hover', index=False),
+                           suffix=title_suffix)
+
+
+@app.route('/view_database', methods=['GET'])
+def view_database():
+    try:
+        conn = sqlite3.connect(os.path.join(BASE_DIR, 'predictions.db'))
+        db_df = pd.read_sql_query("SELECT * FROM predictions ORDER BY id DESC", conn)
+        conn.close()
+        
+        # Format the table similar to view_csv
+        table_html = db_df.to_html(classes='table table-dark table-striped table-hover', index=False)
+        return render_template('view_database.html', table=table_html)
+    except Exception as e:
+        return f"Error accessing database: {e}", 500
+
+
+@app.route('/predict', methods=['GET'])
+def predict():
+    return render_template('predict.html')
+
+
+@app.route('/add_manual', methods=['GET', 'POST'])
+def add_manual():
+    global df
+    if request.method == 'POST':
+        try:
+            roll_number = request.form.get('roll_number', 'N/A')
+            academic_year = request.form.get('academic_year', 'N/A')
+            score = float(request.form['final_score'])
+            grade, label = get_grade(score)
+            
+            data = {
+                'study_hours':           float(request.form['study_hours']),
+                'attendance':            float(request.form['attendance']),
+                'assignments_completed': float(request.form['assignments_completed']),
+                'previous_grade':        float(request.form.get('previous_grade') or df['previous_grade'].median()),
+                'participation':         float(request.form['participation']),
+                'sleep_hours':           float(request.form['sleep_hours']),
+                'internet_usage':        float(request.form.get('internet_usage') or df['internet_usage'].median()),
+            }
+
+            # Append to dataset
+            new_entry = data.copy()
+            new_entry['final_score'] = score
+            df = pd.concat([df, pd.DataFrame([new_entry])], ignore_index=True)
+            try:
+                df.drop(columns=['grade_bin', 'att_bin'], errors='ignore').to_csv(DATA_PATH, index=False)
+            except Exception:
+                pass
+
+            # Store in Database
+            try:
+                conn = sqlite3.connect(os.path.join(BASE_DIR, 'predictions.db'))
+                cursor = conn.cursor()
+                cursor.execute('''
+                    INSERT INTO predictions (
+                        roll_number, academic_year, study_hours, attendance, 
+                        assignments_completed, previous_grade, participation, 
+                        sleep_hours, internet_usage, final_score, grade
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (
+                    roll_number, academic_year, data['study_hours'], data['attendance'],
+                    data['assignments_completed'], data['previous_grade'], data['participation'],
+                    data['sleep_hours'], data['internet_usage'], score, grade
+                ))
+                conn.commit()
+                conn.close()
+                return render_template('add_manual.html', success=f"Data for {roll_number} ({academic_year}) saved successfully!")
+            except Exception as e:
+                return render_template('add_manual.html', error=f"Database insertion error: {e}")
+
+        except Exception as e:
+            return render_template('add_manual.html', error=f"Error: {str(e)}")
+
+    return render_template('add_manual.html')
+
+
+@app.route('/api/predict_score', methods=['POST'])
+def api_predict_score():
+    try:
+        data = request.json
+        features = {
+            'study_hours': float(data.get('study_hours') or 0),
+            'attendance': float(data.get('attendance') or 0),
+            'assignments_completed': float(data.get('assignments_completed') or 0),
+            'previous_grade': float(data.get('previous_grade') or df['previous_grade'].median()),
+            'participation': float(data.get('participation') or 0),
+            'sleep_hours': float(data.get('sleep_hours') or 0),
+            'internet_usage': float(data.get('internet_usage') or df['internet_usage'].median()),
+        }
+        X = pd.DataFrame([features], columns=FEATURES)
+        score = float(np.clip(model.predict(X)[0], 0, 100))
+        return jsonify({'score': round(score, 1)})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/api/history/<roll_number>', methods=['GET'])
+def api_history(roll_number):
+    historical_data = {}
+    try:
+        conn = sqlite3.connect(os.path.join(BASE_DIR, 'predictions.db'))
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT academic_year, final_score
+            FROM predictions
+            WHERE roll_number = ?
+            ORDER BY id ASC
+        ''', (roll_number.upper(),))
+        rows = cursor.fetchall()
+        for r in rows:
+            if r[0] and r[0] != 'N/A':
+                historical_data[r[0]] = float(r[1])
+        conn.close()
+    except Exception as e:
+        print(f"Error fetching API historical data: {e}")
+    return jsonify(historical_data)
+
+
+@app.route('/result', methods=['POST'])
+def result():
+    global df
+    try:
+        previous_prediction = session.get('previous_prediction')
+        roll_number = request.form.get('roll_number', 'N/A')
+        academic_year = request.form.get('academic_year', 'N/A')
+        data = {
+            'study_hours':           float(request.form['study_hours']),
+            'attendance':            float(request.form['attendance']),
+            'assignments_completed': float(request.form['assignments_completed']),
+            'previous_grade':        float(request.form.get('previous_grade') or df['previous_grade'].median()),
+            'participation':         float(request.form['participation']),
+            'sleep_hours':           float(request.form['sleep_hours']),
+            'internet_usage':        float(request.form.get('internet_usage') or df['internet_usage'].median()),
+        }
+
+        X = pd.DataFrame([data], columns=FEATURES)
+        score = float(np.clip(model.predict(X)[0], 0, 100))
+        grade, label = get_grade(score)
+        tips = get_tips(data)
+
+        # Percentile rank in dataset
+        percentile = round((df['final_score'] < score).mean() * 100, 1)
+
+        # Append prediction live to dataset to reflect in dashboard
+        new_entry = data.copy()
+        new_entry['final_score'] = score
+        df = pd.concat([df, pd.DataFrame([new_entry])], ignore_index=True)
+        try:
+            df.drop(columns=['grade_bin', 'att_bin'], errors='ignore').to_csv(DATA_PATH, index=False)
+        except Exception:
+            pass
+
+        # Store in SQLite Database
+        try:
+            conn = sqlite3.connect(os.path.join(BASE_DIR, 'predictions.db'))
+            cursor = conn.cursor()
+            cursor.execute('''
+                INSERT INTO predictions (
+                    roll_number, academic_year, study_hours, attendance, 
+                    assignments_completed, previous_grade, participation, 
+                    sleep_hours, internet_usage, final_score, grade
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (
+                roll_number, academic_year, data['study_hours'], data['attendance'],
+                data['assignments_completed'], data['previous_grade'], data['participation'],
+                data['sleep_hours'], data['internet_usage'], score, grade
+            ))
+            conn.commit()
+            conn.close()
+        except Exception as e:
+            print(f"Database insertion error: {e}")
+
+        session['previous_prediction'] = {
+            'score': round(score, 1),
+            'grade': grade,
+            'label': label,
+            'inputs': data
+        }
+
+        # Fetch historical data for chart
+        historical_data = {}
+        if roll_number and roll_number != 'N/A':
+            try:
+                conn = sqlite3.connect(os.path.join(BASE_DIR, 'predictions.db'))
+                cursor = conn.cursor()
+                cursor.execute('''
+                    SELECT academic_year, final_score
+                    FROM predictions
+                    WHERE roll_number = ?
+                    ORDER BY id ASC
+                ''', (roll_number,))
+                rows = cursor.fetchall()
+                for r in rows:
+                    if r[0] and r[0] != 'N/A':
+                        historical_data[r[0]] = float(r[1])
+                conn.close()
+            except Exception as e:
+                print(f"Error fetching historical data: {e}")
+
+        return render_template('result.html',
+                               score=round(score, 1),
+                               grade=grade,
+                               label=label,
+                               tips=tips,
+                               percentile=percentile,
+                               inputs=data,
+                               roll_number=roll_number,
+                               academic_year=academic_year,
+                               previous_data=previous_prediction,
+                               historical_data=json.dumps(historical_data))
+    except Exception as e:
+        return render_template('predict.html', error=f"Error: {str(e)}")
+
+
+# ─── Run ──────────────────────────────────────────────────────────────────────
+if __name__ == '__main__':
+    print("\n  Student Performance Prediction Web App")
+    print("  Open → http://127.0.0.1:5000\n")
+    app.run(debug=True, port=5000)
